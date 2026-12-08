@@ -72,9 +72,7 @@ class MainActivity : ComponentActivity() {
 }
 
 fun isPhotoRequest(text: String): Boolean {
-    val lower = text.lowercase()
-    val keywords = listOf("photo", "pic", "picture", "selfie", "image", "nude", "tasveer", "dikha", "dikhao")
-    return keywords.any { lower.contains(it) }
+    return Regex("\\bphotos?\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)
 }
 
 suspend fun loadBitmapFromSource(source: String): Bitmap? = withContext(Dispatchers.IO) {
@@ -176,7 +174,6 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
             arr.put(JSONObject().apply {
                 put("role", it.role)
                 put("content", it.content)
-                // Don't bloat SharedPreferences with huge base64 strings
                 if (it.imageUrl != null && !it.imageUrl.startsWith("data:image")) {
                     put("imageUrl", it.imageUrl)
                 }

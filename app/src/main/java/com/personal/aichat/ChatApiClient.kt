@@ -1,5 +1,6 @@
 package com.personal.aichat
 
+import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -9,6 +10,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.net.URL
 import java.util.concurrent.TimeUnit
 
 data class ChatMsg(
@@ -82,7 +85,8 @@ object ChatApiClient {
         hordeApiKey: String,
         veniceApiKey: String
     ): Result<String> = withContext(Dispatchers.IO) {
-        val fullPrompt = "masterpiece, best quality, photorealistic, 8k raw photo, 24 year old gorgeous Indian woman Naina, long dark wavy hair, expressive eyes, natural skin texture, $userPrompt"
+        // Matched to reference girl's dusky skin, oval face, and long wavy dark hair
+        val fullPrompt = "masterpiece, best quality, photorealistic, 8k raw photo, 24 year old dusky wheatish Indian woman, oval face, thick arched eyebrows, large expressive dark brown eyes, full lips, long voluminous wavy dark brown-black hair parted to the side, natural skin texture, $userPrompt"
 
         if (provider == "venice") {
             generateWithVenice(fullPrompt, veniceApiKey)
@@ -154,18 +158,19 @@ object ChatApiClient {
                 put("height", 768)
                 put("steps", 25)
                 put("n", 1)
+                put("post_processing", JSONArray().apply { put("GFPGAN") })
             }
 
             val payload = JSONObject().apply {
-                put("prompt", fullPrompt)
+                put("prompt", "$fullPrompt ### ugly, deformed face, bad eyes, blurry, cartoon, 3d render, censored")
                 put("params", params)
                 put("nsfw", true)
                 put("censor_nsfw", false)
                 put("r2", true)
                 put("models", JSONArray().apply {
                     put("ICBINP - I Can't Believe It's Not Photography")
-                    put("Deliberate")
-                    put("Realistic Vision")
+                    put("AbsoluteReality")
+                    put("CyberRealistic")
                 })
             }
 
@@ -205,6 +210,69 @@ object ChatApiClient {
             }
 
             Result.failure(Exception("Image queue took too long. Try again!"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun swapFaceWithReference(
+        generatedImageSource: String,
+        referenceFaceFile: File,
+        faceSwapApiKey: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val key = faceSwapApiKey.trim()
+            if (key.isEmpty()) {
+                return@withContext Result.failure(Exception("Face Swap API key missing"))
+            }
+
+            // Convert reference face file to base64
+            val refBytes = referenceFaceFile.readBytes()
+            val refBase64 = Base64.encodeToString(refBytes, Base64.NO_WRAP)
+
+            // Convert generated image (URL or data URI) to raw base64
+            val targetBase64 = if (generatedImageSource.startsWith("data:image")) {
+                generatedImageSource.substringAfter(",")
+            } else {
+                val bytes = URL(generatedImageSource).openStream().use { it.readBytes() }
+                Base64.encodeToString(bytes, Base64.NO_WRAP)
+            }
+
+            // Segmind Uncensored FaceSwap v2 API
+            val payload = JSONObject().apply {
+                put("source_img", refBase64)
+                put("target_img", targetBase64)
+                put("input_faces_index", 0)
+                put("source_faces_index", 0)
+                put("face_restore", "codeformer-v0.1.0.pth")
+                put("interpolation", "Bilinear")
+                put("detection_face_order", "large-small")
+                put("facedetection", "retinaface_resnet50")
+                put("detect_gender_input", "no")
+                put("detect_gender_source", "no")
+                put("face_restore_weight", 0.75)
+                put("image_format", "jpeg")
+                put("image_quality", 95)
+                put("base64", true)
+            }
+
+            val req = Request.Builder()
+                .url("https://api.segmind.com/v1/faceswap-v2")
+                .addHeader("x-api-key", key)
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            client.newCall(req).execute().use { res ->
+                val raw = res.body?.string() ?: return@withContext Result.failure(Exception("Empty face-swap response"))
+                if (!res.isSuccessful) return@withContext Result.failure(Exception("FaceSwap (${res.code}): $raw"))
+                val json = JSONObject(raw)
+                val swappedB64 = json.optString("image", "")
+                if (swappedB64.isNotEmpty()) {
+                    Result.success("data:image/jpeg;base64,$swappedB64")
+                } else {
+                    Result.failure(Exception("FaceSwap returned empty image"))
+                }
+            }
         } catch (e: Exception) {
             Result.failure(e)
         }

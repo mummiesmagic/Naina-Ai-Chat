@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -12,7 +13,9 @@ import android.speech.tts.TextToSpeech
 import android.util.Base64
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -43,6 +46,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.URL
 import java.util.Locale
 
@@ -84,6 +88,34 @@ suspend fun loadBitmapFromSource(source: String): Bitmap? = withContext(Dispatch
         } else {
             URL(source).openStream().use { BitmapFactory.decodeStream(it) }
         }
+    } catch (e: Exception) {
+        null
+    }
+}
+
+fun saveReferenceFaceFromUri(context: Context, uri: Uri): Bitmap? {
+    return try {
+        val inputStream = context.contentResolver.openInputStream(uri) ?: return null
+        val original = BitmapFactory.decodeStream(inputStream)
+        inputStream.close()
+        // Resize if too huge to keep API fast
+        val maxDim = 1024
+        val scale = minOf(maxDim.toFloat() / original.width, maxDim.toFloat() / original.height, 1f)
+        val scaled = if (scale < 1f) {
+            Bitmap.createScaledBitmap(
+                original,
+                (original.width * scale).toInt(),
+                (original.height * scale).toInt(),
+                true
+            )
+        } else {
+            original
+        }
+        val outFile = File(context.filesDir, "naina_ref_face.jpg")
+        outFile.outputStream().use { out ->
+            scaled.compress(Bitmap.CompressFormat.JPEG, 92, out)
+        }
+        scaled
     } catch (e: Exception) {
         null
     }
@@ -145,11 +177,31 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
     var veniceApiKey by remember {
         mutableStateOf(prefs.getString("venice_api_key", "") ?: "")
     }
+    var faceSwapApiKey by remember {
+        mutableStateOf(prefs.getString("faceswap_api_key", "") ?: "")
+    }
     var systemPrompt by remember {
         mutableStateOf(prefs.getString("sys_prompt", defaultSystemPrompt) ?: defaultSystemPrompt)
     }
     var voiceEnabled by remember { mutableStateOf(prefs.getBoolean("voice", false)) }
     var showSettings by remember { mutableStateOf(false) }
+
+    val refFaceFile = remember { File(context.filesDir, "naina_ref_face.jpg") }
+    var refFaceBitmap by remember {
+        mutableStateOf(if (refFaceFile.exists()) BitmapFactory.decodeFile(refFaceFile.absolutePath) else null)
+    }
+
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val savedBmp = saveReferenceFaceFromUri(context, uri)
+            if (savedBmp != null) {
+                refFaceBitmap = savedBmp
+                Toast.makeText(context, "Reference face saved!", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     val messages = remember {
         mutableStateListOf<ChatMsg>().apply {
@@ -327,8 +379,28 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
                                         hordeApiKey = imageApiKey,
                                         veniceApiKey = veniceApiKey
                                     )
-                                    imgResult.onSuccess { url ->
-                                        messages.add(ChatMsg("assistant", reply, imageUrl = url))
+                                    imgResult.onSuccess { rawUrl ->
+                                        if (refFaceFile.exists() && faceSwapApiKey.isNotBlank()) {
+                                            statusText = "Matching Naina's reference face..."
+                                            val swapResult = ChatApiClient.swapFaceWithReference(
+                                                generatedImageSource = rawUrl,
+                                                referenceFaceFile = refFaceFile,
+                                                faceSwapApiKey = faceSwapApiKey
+                                            )
+                                            swapResult.onSuccess { swappedUrl ->
+                                                messages.add(ChatMsg("assistant", reply, imageUrl = swappedUrl))
+                                            }.onFailure { swapErr ->
+                                                messages.add(
+                                                    ChatMsg(
+                                                        "assistant",
+                                                        "$reply\n\n(FaceSwap note: ${swapErr.message})",
+                                                        imageUrl = rawUrl
+                                                    )
+                                                )
+                                            }
+                                        } else {
+                                            messages.add(ChatMsg("assistant", reply, imageUrl = rawUrl))
+                                        }
                                     }.onFailure { err ->
                                         messages.add(ChatMsg("assistant", "$reply\n\n(Photo error: ${err.message})"))
                                     }
@@ -416,6 +488,32 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
                         )
                     }
 
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                    Text("Reference Face Lock (Optional):", color = Color(0xFFCE93D8), fontSize = 13.sp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(onClick = { imagePickerLauncher.launch("image/*") }) {
+                            Text(if (refFaceBitmap == null) "Select Face Photo" else "Change Face Photo", fontSize = 12.sp)
+                        }
+                        if (refFaceBitmap != null) {
+                            Image(
+                                bitmap = refFaceBitmap!!.asImageBitmap(),
+                                contentDescription = "Ref Face",
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(8.dp)),
+                                contentScale = ContentScale.Crop
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = faceSwapApiKey,
+                        onValueChange = { faceSwapApiKey = it },
+                        label = { Text("Segmind FaceSwap API Key (Free tier)") }
+                    )
+
                     OutlinedTextField(
                         value = systemPrompt,
                         onValueChange = { systemPrompt = it },
@@ -437,6 +535,7 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
                         .putString("image_provider", imageProvider)
                         .putString("image_api_key", imageApiKey.trim())
                         .putString("venice_api_key", veniceApiKey.trim())
+                        .putString("faceswap_api_key", faceSwapApiKey.trim())
                         .putString("sys_prompt", systemPrompt)
                         .putBoolean("voice", voiceEnabled)
                         .apply()

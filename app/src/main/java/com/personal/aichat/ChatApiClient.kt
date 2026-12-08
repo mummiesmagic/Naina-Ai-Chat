@@ -77,12 +77,75 @@ object ChatApiClient {
     }
 
     suspend fun generateUncensoredImage(
+        provider: String,
         userPrompt: String,
-        hordeApiKey: String
+        hordeApiKey: String,
+        veniceApiKey: String
     ): Result<String> = withContext(Dispatchers.IO) {
-        try {
+        val fullPrompt = "masterpiece, best quality, photorealistic, 8k raw photo, 24 year old gorgeous Indian woman Naina, long dark wavy hair, expressive eyes, natural skin texture, $userPrompt"
+
+        if (provider == "venice") {
+            generateWithVenice(fullPrompt, veniceApiKey)
+        } else {
+            generateWithStableHorde(fullPrompt, hordeApiKey)
+        }
+    }
+
+    private fun generateWithVenice(
+        fullPrompt: String,
+        veniceApiKey: String
+    ): Result<String> {
+        return try {
+            val key = veniceApiKey.trim()
+            if (key.isEmpty()) {
+                return Result.failure(Exception("Venice AI API Key khali hai! Settings me key dalein ya Stable Horde chunein."))
+            }
+
+            val payload = JSONObject().apply {
+                put("model", "lustify-sdxl")
+                put("prompt", fullPrompt)
+                put("negative_prompt", "blurry, lowres, deformed, ugly, cartoon, anime, watermark, censored")
+                put("width", 768)
+                put("height", 1024)
+                put("steps", 25)
+                put("safe_mode", false)
+                put("hide_watermark", true)
+            }
+
+            val req = Request.Builder()
+                .url("https://api.venice.ai/api/v1/image/generate")
+                .addHeader("Authorization", "Bearer $key")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            client.newCall(req).execute().use { res ->
+                val raw = res.body?.string() ?: return Result.failure(Exception("Empty response from Venice AI"))
+                if (!res.isSuccessful) return Result.failure(Exception("Venice API (${res.code}): $raw"))
+                val json = JSONObject(raw)
+                val images = json.optJSONArray("images")
+                if (images != null && images.length() > 0) {
+                    val imgData = images.getString(0)
+                    val formatted = if (imgData.startsWith("http") || imgData.startsWith("data:")) {
+                        imgData
+                    } else {
+                        "data:image/png;base64,$imgData"
+                    }
+                    Result.success(formatted)
+                } else {
+                    Result.failure(Exception("Venice AI returned no image"))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun generateWithStableHorde(
+        fullPrompt: String,
+        hordeApiKey: String
+    ): Result<String> {
+        return try {
             val keyToUse = hordeApiKey.trim().ifEmpty { "0000000000" }
-            val fullPrompt = "masterpiece, best quality, photorealistic, 8k raw photo, 24 year old gorgeous Indian woman Naina, long dark wavy hair, expressive eyes, natural skin texture, $userPrompt"
 
             val params = JSONObject().apply {
                 put("sampler_name", "k_euler_a")
@@ -114,12 +177,11 @@ object ChatApiClient {
                 .build()
 
             val jobId = client.newCall(submitReq).execute().use { res ->
-                val raw = res.body?.string() ?: return@withContext Result.failure(Exception("Empty response"))
-                if (!res.isSuccessful) return@withContext Result.failure(Exception("Image API (${res.code}): $raw"))
+                val raw = res.body?.string() ?: return Result.failure(Exception("Empty response"))
+                if (!res.isSuccessful) return Result.failure(Exception("Image API (${res.code}): $raw"))
                 JSONObject(raw).getString("id")
             }
 
-            // Poll up to 90 seconds for image completion
             repeat(30) {
                 delay(3000)
                 val checkReq = Request.Builder()
@@ -137,7 +199,7 @@ object ChatApiClient {
                     val gens = statusJson.optJSONArray("generations")
                     if (gens != null && gens.length() > 0) {
                         val imgUrl = gens.getJSONObject(0).getString("img")
-                        return@withContext Result.success(imgUrl)
+                        return Result.success(imgUrl)
                     }
                 }
             }

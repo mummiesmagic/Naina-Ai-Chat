@@ -9,11 +9,13 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.speech.tts.TextToSpeech
+import android.util.Base64
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -75,9 +77,15 @@ fun isPhotoRequest(text: String): Boolean {
     return keywords.any { lower.contains(it) }
 }
 
-suspend fun loadBitmapFromUrl(url: String): Bitmap? = withContext(Dispatchers.IO) {
+suspend fun loadBitmapFromSource(source: String): Bitmap? = withContext(Dispatchers.IO) {
     try {
-        URL(url).openStream().use { BitmapFactory.decodeStream(it) }
+        if (source.startsWith("data:image")) {
+            val base64Part = source.substringAfter(",")
+            val bytes = Base64.decode(base64Part, Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } else {
+            URL(source).openStream().use { BitmapFactory.decodeStream(it) }
+        }
     } catch (e: Exception) {
         null
     }
@@ -130,8 +138,14 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
     var modelName by remember {
         mutableStateOf(prefs.getString("model", "@cf/mistralai/mistral-small-3.1-24b-instruct") ?: "")
     }
+    var imageProvider by remember {
+        mutableStateOf(prefs.getString("image_provider", "horde") ?: "horde")
+    }
     var imageApiKey by remember {
         mutableStateOf(prefs.getString("image_api_key", "0000000000") ?: "0000000000")
+    }
+    var veniceApiKey by remember {
+        mutableStateOf(prefs.getString("venice_api_key", "") ?: "")
     }
     var systemPrompt by remember {
         mutableStateOf(prefs.getString("sys_prompt", defaultSystemPrompt) ?: defaultSystemPrompt)
@@ -162,7 +176,10 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
             arr.put(JSONObject().apply {
                 put("role", it.role)
                 put("content", it.content)
-                if (it.imageUrl != null) put("imageUrl", it.imageUrl)
+                // Don't bloat SharedPreferences with huge base64 strings
+                if (it.imageUrl != null && !it.imageUrl.startsWith("data:image")) {
+                    put("imageUrl", it.imageUrl)
+                }
             })
         }
         prefs.edit().putString("chat_history", arr.toString()).apply()
@@ -226,7 +243,7 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
                                 if (!msg.imageUrl.isNullOrBlank()) {
                                     var bmp by remember(msg.imageUrl) { mutableStateOf<Bitmap?>(null) }
                                     LaunchedEffect(msg.imageUrl) {
-                                        bmp = loadBitmapFromUrl(msg.imageUrl)
+                                        bmp = loadBitmapFromSource(msg.imageUrl)
                                     }
                                     Spacer(modifier = Modifier.height(8.dp))
                                     if (bmp != null) {
@@ -302,8 +319,17 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
                                 )
 
                                 if (wantPhoto) {
-                                    statusText = "Naina is clicking a photo for you (15-30s)..."
-                                    val imgResult = ChatApiClient.generateUncensoredImage(text, imageApiKey)
+                                    statusText = if (imageProvider == "venice") {
+                                        "Naina is taking an HD photo (Venice AI)..."
+                                    } else {
+                                        "Naina is clicking a photo for you (15-30s)..."
+                                    }
+                                    val imgResult = ChatApiClient.generateUncensoredImage(
+                                        provider = imageProvider,
+                                        userPrompt = text,
+                                        hordeApiKey = imageApiKey,
+                                        veniceApiKey = veniceApiKey
+                                    )
                                     imgResult.onSuccess { url ->
                                         messages.add(ChatMsg("assistant", reply, imageUrl = url))
                                     }.onFailure { err ->
@@ -352,11 +378,47 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
                         onValueChange = { modelName = it },
                         label = { Text("Model Name") }
                     )
-                    OutlinedTextField(
-                        value = imageApiKey,
-                        onValueChange = { imageApiKey = it },
-                        label = { Text("Stable Horde Image Key (0000000000 = Free)") }
-                    )
+
+                    Text("Image Generator Provider:", color = Color(0xFFCE93D8), fontSize = 13.sp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { imageProvider = "horde" }
+                    ) {
+                        RadioButton(
+                            selected = imageProvider == "horde",
+                            onClick = { imageProvider = "horde" }
+                        )
+                        Text("Stable Horde (100% Free)", fontSize = 14.sp)
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { imageProvider = "venice" }
+                    ) {
+                        RadioButton(
+                            selected = imageProvider == "venice",
+                            onClick = { imageProvider = "venice" }
+                        )
+                        Text("Venice AI (Fast Uncensored HD)", fontSize = 14.sp)
+                    }
+
+                    if (imageProvider == "horde") {
+                        OutlinedTextField(
+                            value = imageApiKey,
+                            onValueChange = { imageApiKey = it },
+                            label = { Text("Stable Horde Key (0000000000 = Free)") }
+                        )
+                    } else {
+                        OutlinedTextField(
+                            value = veniceApiKey,
+                            onValueChange = { veniceApiKey = it },
+                            label = { Text("Venice AI API Key") }
+                        )
+                    }
+
                     OutlinedTextField(
                         value = systemPrompt,
                         onValueChange = { systemPrompt = it },
@@ -375,7 +437,9 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
                         .putString("base_url", baseUrl.trim())
                         .putString("api_key", apiKey.trim())
                         .putString("model", modelName.trim())
+                        .putString("image_provider", imageProvider)
                         .putString("image_api_key", imageApiKey.trim())
+                        .putString("venice_api_key", veniceApiKey.trim())
                         .putString("sys_prompt", systemPrompt)
                         .putBoolean("voice", voiceEnabled)
                         .apply()

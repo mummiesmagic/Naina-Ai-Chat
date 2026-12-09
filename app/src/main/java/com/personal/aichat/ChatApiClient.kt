@@ -1,12 +1,13 @@
 package com.personal.aichat
 
-import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
@@ -66,7 +67,7 @@ object ChatApiClient {
 
             client.newCall(reqBuilder.build()).execute().use { res ->
                 val raw = res.body?.string() ?: return@withContext "Error: Empty response"
-                if (!res.isSuccessful) return@withContext "API Error (${res.code}): $raw"
+                if (!res.isSuccessful) return@withContext "API Error (${res.code}):$raw"
                 val json = JSONObject(raw)
                 json.getJSONArray("choices")
                     .getJSONObject(0)
@@ -85,7 +86,6 @@ object ChatApiClient {
         hordeApiKey: String,
         veniceApiKey: String
     ): Result<String> = withContext(Dispatchers.IO) {
-        // Matched to reference girl's dusky skin, oval face, and long wavy dark hair
         val fullPrompt = "masterpiece, best quality, photorealistic, 8k raw photo, 24 year old dusky wheatish Indian woman, oval face, thick arched eyebrows, large expressive dark brown eyes, full lips, long voluminous wavy dark brown-black hair parted to the side, natural skin texture, $userPrompt"
 
         if (provider == "venice") {
@@ -124,7 +124,7 @@ object ChatApiClient {
 
             client.newCall(req).execute().use { res ->
                 val raw = res.body?.string() ?: return Result.failure(Exception("Empty response from Venice AI"))
-                if (!res.isSuccessful) return Result.failure(Exception("Venice API (${res.code}): $raw"))
+                if (!res.isSuccessful) return Result.failure(Exception("Venice API (${res.code}):$raw"))
                 val json = JSONObject(raw)
                 val images = json.optJSONArray("images")
                 if (images != null && images.length() > 0) {
@@ -183,7 +183,7 @@ object ChatApiClient {
 
             val jobId = client.newCall(submitReq).execute().use { res ->
                 val raw = res.body?.string() ?: return Result.failure(Exception("Empty response"))
-                if (!res.isSuccessful) return Result.failure(Exception("Image API (${res.code}): $raw"))
+                if (!res.isSuccessful) return Result.failure(Exception("Image API (${res.code}):$raw"))
                 JSONObject(raw).getString("id")
             }
 
@@ -215,66 +215,106 @@ object ChatApiClient {
         }
     }
 
-    suspend fun swapFaceWithReference(
+    private fun uploadToGradioSpace(spaceBaseUrl: String, file: File, hfToken: String): String {
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("files", file.name, file.asRequestBody("image/jpeg".toMediaType()))
+            .build()
+
+        val reqBuilder = Request.Builder()
+            .url("$spaceBaseUrl/gradio_api/upload")
+            .post(body)
+        if (hfToken.isNotBlank()) {
+            reqBuilder.addHeader("Authorization", "Bearer ${hfToken.trim()}")
+        }
+
+        client.newCall(reqBuilder.build()).execute().use { res ->
+            val raw = res.body?.string() ?: throw Exception("Upload empty")
+            if (!res.isSuccessful) throw Exception("Upload (${res.code}):$raw")
+            return JSONArray(raw).getString(0)
+        }
+    }
+
+    suspend fun swapFaceWithHuggingFace(
         generatedImageSource: String,
         referenceFaceFile: File,
-        faceSwapApiKey: String
+        cacheDir: File,
+        hfToken: String
     ): Result<String> = withContext(Dispatchers.IO) {
+        val tempTarget = File(cacheDir, "temp_target_${System.currentTimeMillis()}.jpg")
         try {
-            val key = faceSwapApiKey.trim()
-            if (key.isEmpty()) {
-                return@withContext Result.failure(Exception("Face Swap API key missing"))
-            }
-
-            // Convert reference face file to base64
-            val refBytes = referenceFaceFile.readBytes()
-            val refBase64 = Base64.encodeToString(refBytes, Base64.NO_WRAP)
-
-            // Convert generated image (URL or data URI) to raw base64
-            val targetBase64 = if (generatedImageSource.startsWith("data:image")) {
-                generatedImageSource.substringAfter(",")
+            // Save generated image to temp file
+            if (generatedImageSource.startsWith("data:image")) {
+                val b64 = generatedImageSource.substringAfter(",")
+                val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                tempTarget.writeBytes(bytes)
             } else {
-                val bytes = URL(generatedImageSource).openStream().use { it.readBytes() }
-                Base64.encodeToString(bytes, Base64.NO_WRAP)
-            }
-
-            // Segmind Uncensored FaceSwap v2 API
-            val payload = JSONObject().apply {
-                put("source_img", refBase64)
-                put("target_img", targetBase64)
-                put("input_faces_index", 0)
-                put("source_faces_index", 0)
-                put("face_restore", "codeformer-v0.1.0.pth")
-                put("interpolation", "Bilinear")
-                put("detection_face_order", "large-small")
-                put("facedetection", "retinaface_resnet50")
-                put("detect_gender_input", "no")
-                put("detect_gender_source", "no")
-                put("face_restore_weight", 0.75)
-                put("image_format", "jpeg")
-                put("image_quality", 95)
-                put("base64", true)
-            }
-
-            val req = Request.Builder()
-                .url("https://api.segmind.com/v1/faceswap-v2")
-                .addHeader("x-api-key", key)
-                .post(payload.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-
-            client.newCall(req).execute().use { res ->
-                val raw = res.body?.string() ?: return@withContext Result.failure(Exception("Empty face-swap response"))
-                if (!res.isSuccessful) return@withContext Result.failure(Exception("FaceSwap (${res.code}): $raw"))
-                val json = JSONObject(raw)
-                val swappedB64 = json.optString("image", "")
-                if (swappedB64.isNotEmpty()) {
-                    Result.success("data:image/jpeg;base64,$swappedB64")
-                } else {
-                    Result.failure(Exception("FaceSwap returned empty image"))
+                URL(generatedImageSource).openStream().use { input ->
+                    tempTarget.outputStream().use { output -> input.copyTo(output) }
                 }
+            }
+
+            val spaceUrl = "https://tonyassi-face-swap.hf.space"
+            val srcServerPath = uploadToGradioSpace(spaceUrl, referenceFaceFile, hfToken)
+            val dstServerPath = uploadToGradioSpace(spaceUrl, tempTarget, hfToken)
+
+            val dataArray = JSONArray().apply {
+                put(JSONObject().apply {
+                    put("path", srcServerPath)
+                    put("meta", JSONObject().apply { put("_type", "gradio.FileData") })
+                })
+                put(JSONObject().apply {
+                    put("path", dstServerPath)
+                    put("meta", JSONObject().apply { put("_type", "gradio.FileData") })
+                })
+            }
+
+            val callPayload = JSONObject().apply { put("data", dataArray) }
+            val callBuilder = Request.Builder()
+                .url("$spaceUrl/gradio_api/call/swap_faces")
+                .post(callPayload.toString().toRequestBody("application/json".toMediaType()))
+            if (hfToken.isNotBlank()) {
+                callBuilder.addHeader("Authorization", "Bearer ${hfToken.trim()}")
+            }
+
+            val eventId = client.newCall(callBuilder.build()).execute().use { res ->
+                val raw = res.body?.string() ?: return@withContext Result.failure(Exception("HF call empty"))
+                if (!res.isSuccessful) return@withContext Result.failure(Exception("HF Space (${res.code}):$raw"))
+                JSONObject(raw).getString("event_id")
+            }
+
+            val sseBuilder = Request.Builder()
+                .url("$spaceUrl/gradio_api/call/swap_faces/$eventId")
+                .get()
+            if (hfToken.isNotBlank()) {
+                sseBuilder.addHeader("Authorization", "Bearer ${hfToken.trim()}")
+            }
+
+            client.newCall(sseBuilder.build()).execute().use { res ->
+                val sseText = res.body?.string() ?: return@withContext Result.failure(Exception("HF stream empty"))
+                val lines = sseText.lines()
+                for (i in lines.indices) {
+                    if (lines[i].startsWith("event: complete") && i + 1 < lines.size) {
+                        val dataLine = lines[i + 1].removePrefix("data:").trim()
+                        val outArr = JSONArray(dataLine)
+                        val fileObj = outArr.getJSONObject(0)
+                        val resultUrl = fileObj.optString("url", "").ifEmpty {
+                            val p = fileObj.optString("path", "")
+                            if (p.isNotEmpty()) "$spaceUrl/gradio_api/file=$p" else ""
+                        }
+                        if (resultUrl.isNotEmpty()) {
+                            return@withContext Result.success(resultUrl)
+                        }
+                    } else if (lines[i].startsWith("event: error")) {
+                        return@withContext Result.failure(Exception("HF Space busy/error"))
+                    }
+                }
+                Result.failure(Exception("HF Space timeout"))
             }
         } catch (e: Exception) {
             Result.failure(e)
+        } finally {
+            if (tempTarget.exists()) tempTarget.delete()
         }
     }
 }

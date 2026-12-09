@@ -151,7 +151,7 @@ object ChatApiClient {
         return try {
             val keyToUse = hordeApiKey.trim().ifEmpty { "0000000000" }
 
-            // 512x512 + 20 steps = 0 Kudos required even under heavy demand
+            // 512x512 + 20 steps + any available worker = fastest free generation
             val params = JSONObject().apply {
                 put("sampler_name", "k_euler_a")
                 put("cfg_scale", 7.0)
@@ -167,12 +167,6 @@ object ChatApiClient {
                 put("nsfw", true)
                 put("censor_nsfw", false)
                 put("r2", true)
-                put("models", JSONArray().apply {
-                    put("ICBINP - I Can't Believe It's Not Photography")
-                    put("AbsoluteReality")
-                    put("CyberRealistic")
-                    put("Deliberate")
-                })
             }
 
             val submitReq = Request.Builder()
@@ -188,7 +182,7 @@ object ChatApiClient {
                 JSONObject(raw).getString("id")
             }
 
-            repeat(35) {
+            repeat(50) {
                 delay(3000)
                 val checkReq = Request.Builder()
                     .url("https://aihorde.net/api/v2/generate/status/$jobId")

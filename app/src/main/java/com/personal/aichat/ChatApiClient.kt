@@ -67,7 +67,7 @@ object ChatApiClient {
 
             client.newCall(reqBuilder.build()).execute().use { res ->
                 val raw = res.body?.string() ?: return@withContext "Error: Empty response"
-                if (!res.isSuccessful) return@withContext "API Error (${res.code}):$raw"
+                if (!res.isSuccessful) return@withContext "API Error (${res.code}): $raw"
                 val json = JSONObject(raw)
                 json.getJSONArray("choices")
                     .getJSONObject(0)
@@ -124,7 +124,7 @@ object ChatApiClient {
 
             client.newCall(req).execute().use { res ->
                 val raw = res.body?.string() ?: return Result.failure(Exception("Empty response from Venice AI"))
-                if (!res.isSuccessful) return Result.failure(Exception("Venice API (${res.code}):$raw"))
+                if (!res.isSuccessful) return Result.failure(Exception("Venice API (${res.code}): $raw"))
                 val json = JSONObject(raw)
                 val images = json.optJSONArray("images")
                 if (images != null && images.length() > 0) {
@@ -151,14 +151,14 @@ object ChatApiClient {
         return try {
             val keyToUse = hordeApiKey.trim().ifEmpty { "0000000000" }
 
+            // 512x512 + 20 steps = 0 Kudos required even under heavy demand
             val params = JSONObject().apply {
                 put("sampler_name", "k_euler_a")
                 put("cfg_scale", 7.0)
                 put("width", 512)
-                put("height", 768)
-                put("steps", 25)
+                put("height", 512)
+                put("steps", 20)
                 put("n", 1)
-                put("post_processing", JSONArray().apply { put("GFPGAN") })
             }
 
             val payload = JSONObject().apply {
@@ -171,6 +171,7 @@ object ChatApiClient {
                     put("ICBINP - I Can't Believe It's Not Photography")
                     put("AbsoluteReality")
                     put("CyberRealistic")
+                    put("Deliberate")
                 })
             }
 
@@ -183,11 +184,11 @@ object ChatApiClient {
 
             val jobId = client.newCall(submitReq).execute().use { res ->
                 val raw = res.body?.string() ?: return Result.failure(Exception("Empty response"))
-                if (!res.isSuccessful) return Result.failure(Exception("Image API (${res.code}):$raw"))
+                if (!res.isSuccessful) return Result.failure(Exception("Image API (${res.code}): $raw"))
                 JSONObject(raw).getString("id")
             }
 
-            repeat(30) {
+            repeat(35) {
                 delay(3000)
                 val checkReq = Request.Builder()
                     .url("https://aihorde.net/api/v2/generate/status/$jobId")
@@ -230,7 +231,7 @@ object ChatApiClient {
 
         client.newCall(reqBuilder.build()).execute().use { res ->
             val raw = res.body?.string() ?: throw Exception("Upload empty")
-            if (!res.isSuccessful) throw Exception("Upload (${res.code}):$raw")
+            if (!res.isSuccessful) throw Exception("Upload (${res.code}): $raw")
             return JSONArray(raw).getString(0)
         }
     }
@@ -243,7 +244,6 @@ object ChatApiClient {
     ): Result<String> = withContext(Dispatchers.IO) {
         val tempTarget = File(cacheDir, "temp_target_${System.currentTimeMillis()}.jpg")
         try {
-            // Save generated image to temp file
             if (generatedImageSource.startsWith("data:image")) {
                 val b64 = generatedImageSource.substringAfter(",")
                 val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
@@ -279,7 +279,7 @@ object ChatApiClient {
 
             val eventId = client.newCall(callBuilder.build()).execute().use { res ->
                 val raw = res.body?.string() ?: return@withContext Result.failure(Exception("HF call empty"))
-                if (!res.isSuccessful) return@withContext Result.failure(Exception("HF Space (${res.code}):$raw"))
+                if (!res.isSuccessful) return@withContext Result.failure(Exception("HF Space (${res.code}): $raw"))
                 JSONObject(raw).getString("event_id")
             }
 

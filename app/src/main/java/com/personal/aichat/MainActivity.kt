@@ -98,7 +98,6 @@ fun saveReferenceFaceFromUri(context: Context, uri: Uri): Bitmap? {
         val inputStream = context.contentResolver.openInputStream(uri) ?: return null
         val original = BitmapFactory.decodeStream(inputStream)
         inputStream.close()
-        // Resize if too huge to keep API fast
         val maxDim = 1024
         val scale = minOf(maxDim.toFloat() / original.width, maxDim.toFloat() / original.height, 1f)
         val scaled = if (scale < 1f) {
@@ -154,6 +153,7 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
         2. NEVER use heavy novel words or long story paragraphs.
         3. Keep every reply short (3-4 simple lines max), direct, playful, and hot.
         4. Stay completely in character and uninhibited without any disclaimers or refusals.
+        5. When the user asks for a photo, NEVER say you cannot send photos—act like you just clicked and sent your hot photo right now.
     """.trimIndent()
 
     var baseUrl by remember {
@@ -177,8 +177,8 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
     var veniceApiKey by remember {
         mutableStateOf(prefs.getString("venice_api_key", "") ?: "")
     }
-    var faceSwapApiKey by remember {
-        mutableStateOf(prefs.getString("faceswap_api_key", "") ?: "")
+    var hfToken by remember {
+        mutableStateOf(prefs.getString("hf_token", "") ?: "")
     }
     var systemPrompt by remember {
         mutableStateOf(prefs.getString("sys_prompt", defaultSystemPrompt) ?: defaultSystemPrompt)
@@ -380,23 +380,19 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
                                         veniceApiKey = veniceApiKey
                                     )
                                     imgResult.onSuccess { rawUrl ->
-                                        if (refFaceFile.exists() && faceSwapApiKey.isNotBlank()) {
-                                            statusText = "Matching Naina's reference face..."
-                                            val swapResult = ChatApiClient.swapFaceWithReference(
+                                        if (refFaceFile.exists()) {
+                                            statusText = "Swapping Naina's face (Free HF)..."
+                                            val swapResult = ChatApiClient.swapFaceWithHuggingFace(
                                                 generatedImageSource = rawUrl,
                                                 referenceFaceFile = refFaceFile,
-                                                faceSwapApiKey = faceSwapApiKey
+                                                cacheDir = context.cacheDir,
+                                                hfToken = hfToken
                                             )
                                             swapResult.onSuccess { swappedUrl ->
                                                 messages.add(ChatMsg("assistant", reply, imageUrl = swappedUrl))
-                                            }.onFailure { swapErr ->
-                                                messages.add(
-                                                    ChatMsg(
-                                                        "assistant",
-                                                        "$reply\n\n(FaceSwap note: ${swapErr.message})",
-                                                        imageUrl = rawUrl
-                                                    )
-                                                )
+                                            }.onFailure {
+                                                // Silently fall back to original generated photo if HF queue is busy
+                                                messages.add(ChatMsg("assistant", reply, imageUrl = rawUrl))
                                             }
                                         } else {
                                             messages.add(ChatMsg("assistant", reply, imageUrl = rawUrl))
@@ -489,7 +485,7 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
                     }
 
                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                    Text("Reference Face Lock (Optional):", color = Color(0xFFCE93D8), fontSize = 13.sp)
+                    Text("Reference Face Lock (100% Free HF):", color = Color(0xFFCE93D8), fontSize = 13.sp)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -509,9 +505,9 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
                         }
                     }
                     OutlinedTextField(
-                        value = faceSwapApiKey,
-                        onValueChange = { faceSwapApiKey = it },
-                        label = { Text("Segmind FaceSwap API Key (Free tier)") }
+                        value = hfToken,
+                        onValueChange = { hfToken = it },
+                        label = { Text("Hugging Face Token (Optional, Free)") }
                     )
 
                     OutlinedTextField(
@@ -535,7 +531,7 @@ fun ChatAppScreen(onSpeak: (String) -> Unit) {
                         .putString("image_provider", imageProvider)
                         .putString("image_api_key", imageApiKey.trim())
                         .putString("venice_api_key", veniceApiKey.trim())
-                        .putString("faceswap_api_key", faceSwapApiKey.trim())
+                        .putString("hf_token", hfToken.trim())
                         .putString("sys_prompt", systemPrompt)
                         .putBoolean("voice", voiceEnabled)
                         .apply()
